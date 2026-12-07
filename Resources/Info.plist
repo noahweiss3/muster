@@ -12,6 +12,7 @@
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Muster needs to select the iTerm pane that requested approval.</string>
   <key>NSHumanReadableCopyright</key><string>MIT License</string>
   <key>CFBundleURLTypes</key>
   <array>

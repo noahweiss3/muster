@@ -287,6 +287,55 @@ final class Shell {
 
 // MARK: - Fixture home
 
+/// A real curl hook client in its own login session, with or without a controlling terminal.
+final class ApprovalClient {
+    private let process = Process()
+    private let prefix: String
+
+    init(fx: Fixture, port: UInt16, path: String, headers: [String: String], payload: [String: Any], terminal: Bool) {
+        prefix = fx.path("approval-client-" + UUID().uuidString)
+        let launcher = """
+        import os, pty, sys
+        terminal, prefix = sys.argv[1:3]
+        pid, master = pty.fork() if terminal == "tty" else (os.fork(), None)
+        if pid:
+            _, status = os.waitpid(pid, 0)
+            sys.exit(os.waitstatus_to_exitcode(status))
+        if terminal != "tty":
+            os.setsid()
+        with open(prefix + ".tty", "w") as f:
+            f.write(os.ttyname(0) if os.isatty(0) else "detached")
+        # macOS drops the controlling terminal when the last slave descriptor closes.
+        if terminal == "tty":
+            os.set_inheritable(os.dup(0), True)
+        # Hooks use pipes or files for their input and output, including in a terminal.
+        with open(os.devnull, "r+") as devnull:
+            for fd in range(3):
+                os.dup2(devnull.fileno(), fd)
+        os.execv("/usr/bin/curl", ["curl", *sys.argv[3:]])
+        """
+        try? json(payload).write(to: URL(fileURLWithPath: prefix + ".json"))
+        let headerArgs = headers.flatMap { ["-H", "\($0.key): \($0.value)"] }
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.currentDirectoryURL = (payload["cwd"] as? String).map { URL(fileURLWithPath: $0) }
+        process.arguments = ["-c", launcher, terminal ? "tty" : "desktop", prefix]
+            + ["-sS", "--max-time", "30", "--include", "--output", prefix + ".http", "--data-binary", "@" + prefix + ".json"]
+            + headerArgs + ["http://127.0.0.1:\(port)\(path)"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        do { try process.run() } catch { fatal("could not launch approval client: \(error)") }
+    }
+
+    var tty: String? { try? String(contentsOfFile: prefix + ".tty", encoding: .utf8) }
+
+    func response(within timeout: Double) -> Response? {
+        let end = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < end { pause(0.02) }
+        guard !process.isRunning, process.terminationStatus == 0, let data = FileManager.default.contents(atPath: prefix + ".http") else { return nil }
+        return HTTP.parse(data, elapsed: 0)
+    }
+}
+
 /// A temporary folder standing in for the user's home. Nothing outside it is written.
 final class Fixture {
     private static var all: [Fixture] = []

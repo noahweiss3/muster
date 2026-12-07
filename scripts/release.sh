@@ -55,7 +55,7 @@ if [ -n "${ADHOC:-}" ] && [ -z "$IDENTITY" ]; then
   exit 0
 fi
 
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+codesign --force --options runtime --entitlements "$HERE/Resources/Entitlements.plist" --timestamp --sign "$IDENTITY" "$APP"
 codesign --verify --strict --deep "$APP"
 
 notarize() {

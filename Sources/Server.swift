@@ -28,6 +28,17 @@ final class HookServer {
     /// One request's connection, open until it's answered.
     struct Exchange {
         fileprivate let connection: NWConnection
+        let serverPort: UInt16
+
+        var clientPort: UInt16? {
+            guard case let .hostPort(.ipv4(address), port) = connection.endpoint, address == .loopback else { return nil }
+            return port.rawValue
+        }
+
+        var isOpen: Bool {
+            if case .ready = connection.state { return true }
+            return false
+        }
 
         /// Answers with a JSON body (empty steps aside) and closes.
         func reply(_ body: Data) {
@@ -77,7 +88,7 @@ final class HookServer {
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
         guard let l = try? NWListener(using: params) else { return }
-        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.newConnectionHandler = { [weak self] c in self?.accept(c, on: number) }
         l.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -96,7 +107,7 @@ final class HookServer {
         listener = l
     }
 
-    private func accept(_ c: NWConnection) {
+    private func accept(_ c: NWConnection, on port: UInt16) {
         guard incoming.count < maxIncoming else { c.cancel(); return }
         let id = ObjectIdentifier(c)
         let late = DispatchWorkItem { [weak self] in
@@ -106,7 +117,7 @@ final class HookServer {
         incoming[id] = late
         queue.asyncAfter(deadline: .now() + deadline, execute: late)
         c.start(queue: queue)
-        read(c, Data())
+        read(Exchange(connection: c, serverPort: port), Data())
     }
 
     /// Done sending: a whole request, or nothing more to wait for.
@@ -114,7 +125,8 @@ final class HookServer {
         incoming.removeValue(forKey: ObjectIdentifier(c))?.cancel()
     }
 
-    private func read(_ c: NWConnection, _ buffer: Data) {
+    private func read(_ exchange: Exchange, _ buffer: Data) {
+        let c = exchange.connection
         c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, error in
             guard let self else { return }
             var buffer = buffer
@@ -122,10 +134,10 @@ final class HookServer {
             switch HTTPRequest.parse(buffer) {
             case .complete(let request):
                 self.arrived(c)
-                self.onRequest?(request, Exchange(connection: c))
+                self.onRequest?(request, exchange)
                 if done || error != nil { c.cancel() } else { self.watch(c) }
             case .partial where !done && error == nil:
-                self.read(c, buffer)
+                self.read(exchange, buffer)
             default:
                 self.arrived(c)
                 c.cancel()

@@ -243,6 +243,11 @@ enum SourceState: Equatable {
     }
 }
 
+enum CodexClient: String {
+    case tui = "codex-tui"
+    case desktop = "Codex Desktop"
+}
+
 struct Session: Equatable {
     let agent: Agent
     let sid: String
@@ -262,6 +267,8 @@ struct Session: Equatable {
     var lastActivity: Date?  // a heartbeat, separate from the status change used to resolve prompts
     var remoteHost: String?
     var remoteOffline = false
+    var codexClient: CodexClient?
+    var codexThreadName: String?
 
     var id: String {
         let local = "\(agent.rawValue):\(sid)"

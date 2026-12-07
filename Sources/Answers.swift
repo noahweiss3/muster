@@ -7,7 +7,7 @@ import AppKit
 // Claude Code shows its native permission dialog while the hook waits, and the
 // first answer wins, so those are held until answered. A question or a Codex
 // approval only reaches its native prompt once the hook returns, so Muster lets
-// go as soon as you're looking at the app the agent runs in.
+// go when you open the requesting terminal pane or bring its desktop app forward.
 
 struct Prompt {
     enum Kind {
@@ -27,6 +27,7 @@ struct Prompt {
     /// The rest of what the agent sent, for the alert's details (⌥↓).
     var context = Context()
     var remoteHost: String?
+    var origin: ProcessHost.Origin?
 
     struct Context {
         var reason = ""                 // the agent's own one-line explanation, when it gives one
@@ -221,6 +222,12 @@ final class Prompts {
         drop(id)
     }
 
+    func releaseAfterOpening(_ id: UUID) {
+        guard pending[id]?.blocksNative == true else { return }
+        release(id)
+        Store.shared.refreshPrompts()
+    }
+
     func endGuidedChecks() {
         for id in Array(guided) { release(id) }
         Store.shared.refreshPrompts()
@@ -244,10 +251,14 @@ final class Prompts {
     }
 
     private func isHost(_ app: NSRunningApplication, of p: Prompt) -> Bool {
+        // App activation alone cannot identify the visible terminal pane.
+        guard p.origin?.tty == nil else { return false }
+        if p.agent == .codex, Store.shared.sessions.contains(where: {
+            $0.sid == p.sessionID && $0.remoteHost == nil && $0.codexClient == .tui
+        }) { return false }
         if E2E.on { return E2E.front == p.agent }
-        if p.agent.bundleIDs.contains(app.bundleIdentifier ?? "") { return true }
-        let probe = Session(agent: p.agent, sid: p.sessionID, status: .needsYou, since: p.created, title: "", project: p.project, appID: "")
-        return ProcessHost.app(running: probe)?.processIdentifier == app.processIdentifier
+        if let host = p.origin?.app { return host.processIdentifier == app.processIdentifier }
+        return p.agent.bundleIDs.contains(app.bundleIdentifier ?? "")
     }
 
     private func expire() {
@@ -274,9 +285,23 @@ final class Prompts {
               let input = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any],
               let prompt = parse(r.path, input) else { x.reply(Data()); return }
         HookSetup.shared.received(prompt)
+        x.onClose { DispatchQueue.main.async { [weak self] in
+            HookSetup.shared.disconnected(prompt)
+            guard let self, self.pending[prompt.id] != nil else { return }
+            self.drop(prompt.id)
+            Store.shared.refreshPrompts()
+        } }
+        ProcessHost.findOrigin(of: x) { [weak self] origin in
+            guard let self, x.isOpen else { return }
+            var prompt = prompt
+            prompt.origin = origin
+            self.hold(prompt, input: input, exchange: x)
+        }
+    }
+
+    private func hold(_ prompt: Prompt, input: [String: Any], exchange x: HookServer.Exchange) {
         let checking = HookSetup.shared.isGuidedCheck(prompt.agent)
         if prompt.blocksNative, !checking, let front = NSWorkspace.shared.frontmostApplication, isHost(front, of: prompt) {
-            HookSetup.shared.disconnected(prompt)
             x.release()
             return
         }
@@ -286,11 +311,6 @@ final class Prompts {
         releases[prompt.id] = x.release
         deliveries[prompt.id] = { x.deliver($0, completion: $1) }
         raw[prompt.id] = input
-        x.onClose { DispatchQueue.main.async { [weak self] in
-            HookSetup.shared.disconnected(prompt)
-            self?.drop(prompt.id)
-            Store.shared.refreshPrompts()
-        } }
         onChange?()
         Store.shared.refreshPrompts()
     }

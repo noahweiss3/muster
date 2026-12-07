@@ -84,6 +84,11 @@ final class Headless {
         pipeline()
         roundTrips()
         opening()
+        approvalCardRouting()
+        codexDaemonRouting()
+        codexITermFocus()
+        codexITermProcessIdentity()
+        codexITermCLIFocus()
         remoteSessions()
         files()
         failSafe()
@@ -906,6 +911,320 @@ final class Headless {
         one.append(one.toolResult("SQS"), one.reply("Queued."))
         two.append(two.toolResult("eu-west"), two.reply("Moved."))
         expect(app, "both finish") { $0.status(one.id) == "done" && $0.status(two.id) == "done" }
+    }
+
+    private func approvalCardRouting() {
+        section("Opening held approval cards")
+        let project = "shared-approval-project"
+        let desktop = CodexFixture(fx, project: project)
+        let claude = ClaudeFixture(fx, project: project)
+        let claudeAppID = "local_" + UUID().uuidString.lowercased()
+        claude.write(claude.user("Review the command"), claude.toolUse("Bash"))
+        claude.appRecord(appID: claudeAppID, title: "Desktop approval")
+        expect(app, "the desktop Claude session has its deep-link ID") { $0.session(claude.id)?["appID"] as? String == claudeAppID }
+
+        func client(_ path: String, _ payload: [String: Any], terminal: Bool) -> ApprovalClient {
+            ApprovalClient(fx: fx, port: permissionURL.port, path: path, headers: claudeHeaders, payload: payload, terminal: terminal)
+        }
+        func click(_ key: String, sid: String, url: String, _ what: String) {
+            guard expect(app, "the approval card shows \(key)", { $0.visible("alert") && $0.alertSession == key && $0.promptID(key) != nil }) else { return }
+            let count = fx.opened().count
+            app.act("alert", ["part": "open"])
+            opened(what, after: count, url: url, sid: sid)
+        }
+        let desktopCodex = client("/codex/permission", desktop.permissionPayload(command: "pwd"), terminal: false)
+        let cp = held("codex", desktop.id, "permission", "a desktop Codex request is held")
+        check(desktopCodex.tty == "detached", "the desktop Codex client has no terminal")
+        click(desktop.key, sid: desktop.id, url: "codex://threads/\(desktop.id)", "the desktop Codex card opens its thread")
+        if app.state()?.promptID(desktop.key) != nil { answer(cp, "deny") }
+
+        let desktopClaude = client(permissionURL.path, claude.permissionPayload(command: "pwd", suggestions: []), terminal: false)
+        let hp = held("claude", claude.sid, "permission", "a desktop Claude request is held")
+        check(desktopClaude.tty == "detached", "the desktop Claude client has no terminal")
+        click(claude.id, sid: claude.sid, url: "claude://code/needs-input?session=\(claudeAppID)&source=muster",
+              "the desktop Claude card opens the matching needs-input link")
+        if app.state()?.promptID(claude.id) != nil { answer(hp, "deny") }
+
+        // Both clients have the same agent, cwd and command, and both requests stay open.
+        let terminals = (0..<2).map { _ in CodexFixture(fx, project: project) }
+        let clients = terminals.map { client("/codex/permission", $0.permissionPayload(command: "pwd"), terminal: true) }
+        let prompts = terminals.map { held("codex", $0.id, "permission", "a terminal Codex request is held") }
+        let ttys = clients.compactMap(\.tty)
+        guard ttys.count == 2, Set(ttys).count == 2, ttys.allSatisfy({ $0.hasPrefix("/dev/ttys") }) else {
+            return check(false, "the terminal clients have two distinct macOS PTYs")
+        }
+        guard let first = terminals.firstIndex(where: { $0.key == app.state()?.alertSession }) else {
+            return check(false, "a held terminal approval is on the card")
+        }
+        for i in [first, 1 - first] {
+            click(terminals[i].key, sid: terminals[i].id, url: "iterm:" + ttys[i], "the terminal Codex card focuses its requesting PTY \(ttys[i])")
+            let result = clients[i].response(within: 2)
+            check(result?.isEmpty200 == true && result?.headers["x-muster"] == "release",
+                  "opening the terminal card returns native control to its requesting hook")
+            if i == first {
+                check(app.state()?.promptID(terminals[1 - i].key) == prompts[1 - i]?["id"] as? String,
+                      "the other terminal's approval stays held")
+            }
+            if app.state()?.promptID(terminals[i].key) != nil { answer(prompts[i], "deny") }
+        }
+        claude.append(claude.toolResult(), claude.reply())
+    }
+
+    private func codexDaemonRouting() {
+        section("Opening Codex sessions backed by the app-server daemon")
+        let project = "shared-codex-project"
+        let desktop = CodexFixture(fx, project: project)
+        let terminal = CodexFixture(fx, project: project)
+        let other = CodexFixture(fx, project: project)
+        let panesFile = "muster-e2e-terminal-panes.json"
+        defer { fx.remove(panesFile) }
+
+        func initialize(_ thread: CodexFixture, originator: String) {
+            thread.write(jsonLine(["timestamp": iso(Date()), "type": "session_meta", "payload": [
+                "id": thread.id, "cwd": thread.cwd, "originator": originator, "source": "vscode"]]),
+                thread.turnContext(), thread.started(), thread.completed())
+            thread.register(title: "Choose a branch")
+        }
+        func pane(_ tty: String, _ thread: CodexFixture) -> [String: String] {
+            ["tty": tty, "title": "[ ! ] Action Required | \(project)",
+             "footer": "gpt-6.2-sol · \(thread.cwd) · \(thread.id)"]
+        }
+        func askAndOpen(_ thread: CodexFixture, url: String, _ what: String) {
+            let id = "call_" + hex(16)
+            let question = "Which branch should I use?"
+            let arguments = String(decoding: json(["questions": [["id": "branch", "header": "Branch",
+                "question": question, "options": [["label": "Main", "description": "Use the default branch."],
+                                                  ["label": "Feature", "description": "Use the feature branch."]]]]]), as: UTF8.self)
+            thread.append(thread.started(), jsonLine(["timestamp": iso(Date()), "type": "response_item", "payload": [
+                "type": "function_call", "name": "request_user_input", "call_id": id, "arguments": arguments]]))
+            if expect(app, "the transcript question is on its own alert", {
+                $0.visible("alert") && $0.alertSession == thread.key && $0.status(thread.key) == "needsYou"
+                    && $0.session(thread.key)?["asking"] as? String == question && $0.promptID(thread.key) == nil
+            }) {
+                let count = fx.opened().count
+                app.act("alert", ["part": "open"])
+                opened(what, after: count, url: url, sid: thread.id)
+            }
+            thread.append(jsonLine(["timestamp": iso(Date()), "type": "response_item", "payload": [
+                "type": "function_call_output", "call_id": id, "output": "{\"answers\":{\"branch\":{\"answers\":[\"Main\"]}}}"]]),
+                thread.completed())
+            expect(app, "the transcript answer clears its question") { $0.status(thread.key) == "done" && $0.session(thread.key)?["asking"] is NSNull }
+        }
+        func openDetachedApproval(url: String, opensPane: Bool, _ what: String) {
+            let hook = ApprovalClient(fx: fx, port: permissionURL.port, path: "/codex/permission", headers: claudeHeaders,
+                                      payload: terminal.permissionPayload(command: "pwd"), terminal: false)
+            let prompt = held("codex", terminal.id, "permission", "a detached Codex TUI request is held")
+            check(hook.tty == "detached", "the Codex TUI hook client has no controlling terminal")
+            if let id = prompt?["id"] as? String, expect(app, "the detached hook is on the Codex TUI alert", {
+                $0.visible("alert") && $0.alertSession == terminal.key && $0.promptID(terminal.key) == id
+            }) {
+                let count = fx.opened().count
+                app.act("alert", ["part": "open"])
+                opened(what, after: count, url: url, sid: terminal.id)
+                if opensPane {
+                    let response = hook.response(within: 2)
+                    check(response?.isEmpty200 == true && response?.headers["x-muster"] == "release",
+                          "opening the matching pane returns the detached approval to Codex")
+                } else {
+                    check(hook.response(within: 0.3) == nil && app.state()?.promptID(terminal.key) == id,
+                          "an ambiguous pane match leaves the detached approval held")
+                }
+            }
+            if app.state()?.promptID(terminal.key) != nil { answer(prompt, "deny") }
+            expect(app, "the finished hook clears its prompt") { $0.promptID(terminal.key) == nil }
+        }
+
+        initialize(terminal, originator: "codex-tui")
+        initialize(other, originator: "codex-tui")
+        initialize(desktop, originator: "Codex Desktop")
+        let terminalTTY = "/dev/ttys091"
+        let otherPane = pane("/dev/ttys090", other)
+        let exactPanes = [otherPane, pane(terminalTTY, terminal)]
+        fx.write(panesFile, json(exactPanes))
+        askAndOpen(terminal, url: "iterm:" + terminalTTY, "the Codex TUI question opens the pane with its own session ID")
+        askAndOpen(desktop, url: "codex://threads/\(desktop.id)", "a Codex desktop question still opens its thread in the same directory")
+
+        fx.write(panesFile, json([otherPane]))
+        askAndOpen(terminal, url: "activate:iterm", "a Codex TUI question without a matching pane brings iTerm forward")
+        let ambiguousPanes = exactPanes + [pane("/dev/ttys092", terminal)]
+        fx.write(panesFile, json(ambiguousPanes))
+        askAndOpen(terminal, url: "activate:iterm", "a Codex TUI question with two matching panes brings iTerm forward")
+
+        let threadName = "Validate the release branch"
+        check(SQL.run(CodexFixture.dbPath(fx), "UPDATE threads SET name = ? WHERE id = ?", [threadName, terminal.id]),
+              "the Codex database records the explicit thread name")
+        let modalTitle = "[ ! ] Action Required | \(threadName) | \(project)"
+        let namedPane = ["tty": terminalTTY, "title": modalTitle, "footer": ""]
+        fx.write(panesFile, json([otherPane, namedPane]))
+        askAndOpen(terminal, url: "iterm:" + terminalTTY, "the Codex TUI question opens the uniquely named pane when its footer is hidden")
+        fx.write(panesFile, json([namedPane, ["tty": "/dev/ttys092", "title": modalTitle, "footer": ""]]))
+        askAndOpen(terminal, url: "activate:iterm", "a Codex TUI question with two panes of the same name brings iTerm forward")
+
+        fx.write(panesFile, json(ambiguousPanes))
+        openDetachedApproval(url: "activate:iterm", opensPane: false,
+                             "a detached Codex TUI approval with two matches brings iTerm forward")
+        fx.write(panesFile, json(exactPanes))
+        openDetachedApproval(url: "iterm:" + terminalTTY, opensPane: true, "the detached Codex TUI approval opens its matching pane")
+    }
+
+    private func codexITermFocus() {
+        section("Confirming focus in the exact iTerm session")
+        let terminal = CodexFixture(fx, project: "shared-iterm-project")
+        let other = CodexFixture(fx, project: "shared-iterm-project")
+        let panesFile = "muster-e2e-terminal-panes.json"
+        let focusFile = "muster-e2e-terminal-focus.json"
+        defer {
+            fx.remove(panesFile)
+            fx.remove(focusFile)
+        }
+        for thread in [terminal, other] {
+            thread.write(jsonLine(["timestamp": iso(Date()), "type": "session_meta", "payload": [
+                "id": thread.id, "cwd": thread.cwd, "originator": "codex-tui", "source": "vscode"]]),
+                thread.turnContext(), thread.started(), thread.completed())
+            thread.register(title: "Review the command")
+        }
+        guard expect(app, "both daemon-backed sessions in the same directory are listed", {
+            $0.status(terminal.key) == "done" && $0.status(other.key) == "done"
+        }) else { return }
+
+        let targetSessionID = "w0t1p0:aa1d62f8-ffb0-443d-93f0-f36fc4e3b1ef"
+        let previousSessionID = "w0t0p0:90bb9987-a3f4-4290-80a9-eae33950a724"
+        func pane(_ thread: CodexFixture, tty: String, sessionID: String) -> [String: String] {
+            ["tty": tty, "sessionID": sessionID, "title": "[ ! ] Action Required | shared-iterm-project",
+             "footer": "gpt-6.2-sol · \(thread.cwd) · \(thread.id)"]
+        }
+        fx.write(panesFile, json([pane(other, tty: "/dev/ttys090", sessionID: previousSessionID),
+                                  pane(terminal, tty: "/dev/ttys091", sessionID: targetSessionID)]))
+
+        for activeSessionID in [previousSessionID, targetSessionID] {
+            fx.write(focusFile, json(["activeSessionID": activeSessionID]))
+            let hook = ApprovalClient(fx: fx, port: permissionURL.port, path: "/codex/permission", headers: claudeHeaders,
+                                      payload: terminal.permissionPayload(command: "pwd"), terminal: false)
+            let prompt = held("codex", terminal.id, "permission", "a detached Codex TUI approval is held before opening")
+            check(hook.tty == "detached", "the requesting hook has no controlling terminal")
+            if let id = prompt?["id"] as? String, expect(app, "the intended approval is shown on the alert", {
+                $0.visible("alert") && $0.alertSession == terminal.key && $0.promptID(terminal.key) == id
+            }) {
+                let count = fx.opened().count
+                app.act("alert", ["part": "open"])
+                if activeSessionID == targetSessionID {
+                    opened("opening with confirmed focus reveals the exact iTerm session ID", after: count,
+                           url: "iterm2:reveal?sessionid=" + targetSessionID, sid: terminal.id)
+                    let response = hook.response(within: 2)
+                    check(response?.isEmpty200 == true && response?.headers["x-muster"] == "release",
+                          "iTerm confirming the target session releases its held approval")
+                } else {
+                    opened("opening while the previous tab stays active requests the exact iTerm session ID", after: count,
+                           url: "iterm2:reveal?sessionid=" + targetSessionID, sid: terminal.id)
+                    check(hook.response(within: 0.8) == nil && app.state()?.promptID(terminal.key) == id,
+                          "iTerm reporting the previous tab leaves the original approval held")
+                }
+            }
+            if app.state()?.promptID(terminal.key) != nil { answer(prompt, "deny") }
+            expect(app, "the hook is cleared before the next focus check") { $0.promptID(terminal.key) == nil }
+        }
+    }
+
+    private func codexITermProcessIdentity() {
+        section("Opening iTerm using the foreground process identity")
+        let terminal = CodexFixture(fx, project: "codex-process-identity")
+        terminal.write(jsonLine(["timestamp": iso(Date()), "type": "session_meta", "payload": [
+            "id": terminal.id, "cwd": terminal.cwd, "originator": "codex-tui", "source": "vscode"]]),
+            terminal.turnContext(), terminal.started(), terminal.completed())
+        terminal.register(title: "Review the command")
+        guard expect(app, "the daemon-backed terminal session is listed", { $0.status(terminal.key) == "done" }) else { return }
+
+        let panesFile = "muster-e2e-terminal-panes.json"
+        let identitiesFile = "muster-e2e-terminal-identities.json"
+        let focusFile = "muster-e2e-terminal-focus.json"
+        defer { [panesFile, identitiesFile, focusFile].forEach(fx.remove) }
+        let targetTTY = "/dev/ttys092"
+        let unrelatedTTY = "/dev/ttys093"
+        let targetSession = "w1t3p1:cd06a594-b1f8-4ddd-a234-8aa06412787e"
+        let unrelatedSession = "w1t1p0:4650e80d-a74e-4a62-ace8-048fa911be67"
+        let title = "[ ! ] Action Required | codex-process-identity"
+        fx.write(panesFile, json([
+            ["tty": unrelatedTTY, "title": title, "footer": "gpt-6.2-sol · \(terminal.cwd) · 7bd35973-06c5-4d80-b157-9f9679698ca1"],
+            ["tty": targetTTY, "title": title, "footer": "gpt-6.2-sol · \(terminal.cwd) · \(terminal.id)"]
+        ]))
+        fx.write(identitiesFile, json([targetTTY: targetSession, unrelatedTTY: unrelatedSession]))
+        fx.write(focusFile, json(["activeSessionID": targetSession]))
+
+        let hook = ApprovalClient(fx: fx, port: permissionURL.port, path: "/codex/permission", headers: claudeHeaders,
+                                  payload: terminal.permissionPayload(command: "pwd"), terminal: false)
+        let prompt = held("codex", terminal.id, "permission", "the detached approval is held for the process-identified pane")
+        check(hook.tty == "detached", "the daemon's approval client has no controlling terminal")
+        if let id = prompt?["id"] as? String, expect(app, "the alert shows the detached approval for that Codex thread", {
+            $0.visible("alert") && $0.alertSession == terminal.key && $0.promptID(terminal.key) == id
+        }) {
+            let count = fx.opened().count
+            app.act("alert", ["part": "open"])
+            opened("the matched pane's foreground process supplies the exact reveal session ID", after: count,
+                   url: "iterm2:reveal?sessionid=" + targetSession, sid: terminal.id)
+            let response = hook.response(within: 2)
+            check(response?.isEmpty200 == true && response?.headers["x-muster"] == "release",
+                  "confirmed focus of the process-identified pane releases its approval")
+        }
+        if app.state()?.promptID(terminal.key) != nil { answer(prompt, "deny") }
+    }
+
+    private func codexITermCLIFocus() {
+        section("Opening a Codex pane with the iTerm CLI")
+        let project = "shared-iterm-cli-project"
+        let terminal = CodexFixture(fx, project: project)
+        let other = CodexFixture(fx, project: project)
+        let targetName = "Review the release checklist"
+        let otherName = "Review the deployment checklist"
+        for (thread, name) in [(terminal, targetName), (other, otherName)] {
+            thread.write(jsonLine(["timestamp": iso(Date()), "type": "session_meta", "payload": [
+                "id": thread.id, "cwd": thread.cwd, "originator": "codex-tui", "source": "vscode"]]),
+                thread.turnContext(), thread.started(), thread.completed())
+            thread.register(title: "Review the checklist")
+            check(SQL.run(CodexFixture.dbPath(fx), "UPDATE threads SET name = ? WHERE id = ?", [name, thread.id]),
+                  "the Codex database records the explicit thread name \(name)")
+        }
+        guard expect(app, "both terminal threads in the same directory are listed", {
+            $0.status(terminal.key) == "done" && $0.status(other.key) == "done"
+        }) else { return }
+
+        let panesFile = "muster-e2e-terminal-cli-panes.json"
+        let focusFile = "muster-e2e-terminal-cli-focus.json"
+        defer { [panesFile, focusFile].forEach(fx.remove) }
+        let targetGUID = "CD06A594-b1f8-4DDD-A234-8AA06412787E"
+        let otherGUID = "4650E80D-A74E-4A62-ACE8-048FA911BE67"
+        let reveal = "iterm-cli:focus:" + targetGUID
+        fx.write(panesFile, json([
+            ["tty": "/dev/ttys093", "sessionID": otherGUID, "title": "[ ! ] Action Required | \(otherName)", "footer": ""],
+            ["tty": "/dev/ttys092", "sessionID": targetGUID, "title": "[ ! ] Action Required | \(targetName)", "footer": ""]
+        ]))
+
+        for activeSessionID in [otherGUID, targetGUID] {
+            fx.write(focusFile, json(["activeSessionID": activeSessionID]))
+            let hook = ApprovalClient(fx: fx, port: permissionURL.port, path: "/codex/permission", headers: claudeHeaders,
+                                      payload: terminal.permissionPayload(command: "pwd"), terminal: false)
+            let prompt = held("codex", terminal.id, "permission", "the Codex TUI approval is held for the iTerm CLI check")
+            check(hook.tty == "detached", "the Codex TUI approval client has no controlling terminal")
+            if let id = prompt?["id"] as? String, expect(app, "the named thread's original approval appears on the alert", {
+                $0.visible("alert") && $0.alertSession == terminal.key && $0.promptID(terminal.key) == id
+            }) {
+                let count = fx.opened().count
+                app.act("alert", ["part": "open"])
+                if activeSessionID == targetGUID {
+                    opened("the iTerm CLI focuses the uniquely named Codex pane using its original GUID", after: count,
+                           url: reveal, sid: terminal.id)
+                    let response = hook.response(within: 2)
+                    check(response?.isEmpty200 == true && response?.headers["x-muster"] == "release",
+                          "the iTerm CLI confirming the intended pane releases its held approval")
+                } else {
+                    opened("the iTerm CLI requests the same exact pane while a different pane stays active", after: count,
+                           url: reveal, sid: terminal.id)
+                    check(hook.response(within: 0.8) == nil && app.state()?.promptID(terminal.key) == id,
+                          "the iTerm CLI reporting the previous pane leaves the original approval held")
+                }
+            }
+            if app.state()?.promptID(terminal.key) != nil { answer(prompt, "deny") }
+            expect(app, "the detached approval clears before the next CLI focus check") { $0.promptID(terminal.key) == nil }
+        }
     }
 
     // MARK: files

@@ -1,5 +1,6 @@
 import AppKit
 import CoreServices
+import OSLog
 
 /// Owns the session list. Rescans on file-system events from the apps' own
 /// folders (coalesced) plus a slow timer for time-based transitions, on a
@@ -216,10 +217,11 @@ final class Store {
 }
 
 enum Opener {
-    /// Brings up the session where it runs. A CLI agent in a terminal or editor brings
-    /// that app forward; otherwise the agent's own app opens it: Claude via its
-    /// continue / needs-input link (local_ ids only), Codex by thread, Cursor in the
-    /// Agents window.
+    private static let iTermID = "com.googlecode.iterm2"
+    private static let terminalQueue = DispatchQueue(label: "muster.open-terminal", qos: .userInitiated)
+    private static let terminalLog = Logger(subsystem: "dev.muster", category: "iTermRouting")
+
+    /// Opens a held approval in its terminal pane or the agent's own app.
     static func open(_ s: Session) {
         guard !Store.demo else { return }
         Store.shared.markOpened(s)
@@ -244,7 +246,19 @@ enum Opener {
             }
             return
         }
-        if let host = ProcessHost.app(running: s), !s.agent.bundleIDs.contains(host.bundleIdentifier ?? "") {
+        let prompt = s.promptID.flatMap { Prompts.shared.pending[$0] }
+        if let prompt, let tty = prompt.origin?.tty {
+            openTerminal(tty, for: prompt)
+            return
+        }
+        if s.codexClient == .tui, s.status == .needsYou {
+            openCodexTerminal(s, for: prompt)
+            return
+        }
+        // The directory heuristic is only for sessions without a hook or a desktop mapping.
+        let mayUseDirectory = s.promptID == nil && s.appID.isEmpty && s.codexClient != .desktop
+        let host = prompt?.origin?.app ?? (mayUseDirectory ? ProcessHost.app(running: s) : nil)
+        if let host, !E2E.on, !s.agent.bundleIDs.contains(host.bundleIdentifier ?? "") {
             host.activate()
             return
         }
@@ -261,6 +275,373 @@ enum Opener {
         }
         activate(s.agent)
     }
+
+    private static func openTerminal(_ tty: String, for prompt: Prompt) {
+        if E2E.on {
+            if let panes = fixturePanes("cli-panes"), let pane = uniquePane(in: panes, tty: tty) {
+                openCLIFixturePane(pane, for: prompt)
+                return
+            }
+            let pane = fixturePanes()?.first { $0.tty == tty } ?? ITermPane(tty: tty, sessionID: nil, title: "", footer: "")
+            openFixturePane(pane, for: prompt)
+            return
+        }
+        if let host = prompt.origin?.app, host.bundleIdentifier != iTermID {
+            if host.activate() { Prompts.shared.releaseAfterOpening(prompt.id) }
+            return
+        }
+        guard let terminal = NSRunningApplication.runningApplications(withBundleIdentifier: iTermID).first else { return }
+        terminalQueue.async {
+            if let cli = iTermCLI(in: terminal), let panes = cliPanes(cli, matching: [tty], readFooter: false),
+               let pane = uniquePane(in: panes, tty: tty), focusCLI(pane, using: cli, in: terminal, for: prompt) { return }
+            focusITerm(tty, agent: prompt.agent, in: terminal, for: prompt,
+                      activateIfUnresolved: prompt.origin?.app?.bundleIdentifier == iTermID)
+        }
+    }
+
+    private struct ITermPane: Decodable {
+        let tty: String
+        let sessionID: String?
+        let title: String
+        let footer: String
+
+        var threadIDs: Set<UUID> {
+            Set(footer.split(whereSeparator: { $0 == "·" || $0.isNewline }).compactMap {
+                UUID(uuidString: $0.trimmingCharacters(in: .whitespaces))
+            })
+        }
+
+        func showsTitle(_ expected: String) -> Bool {
+            title.components(separatedBy: " | ").contains { component in
+                var label = component.trimmingCharacters(in: .whitespaces)
+                // The default activity spinner precedes the first title segment.
+                while let first = label.unicodeScalars.first, first == "●" || (0x2800...0x28ff).contains(first.value) {
+                    label = String(label.unicodeScalars.dropFirst()).trimmingCharacters(in: .whitespaces)
+                }
+                return label == expected
+            }
+        }
+    }
+
+    private struct ITermFocusFixture: Decodable {
+        let activeSessionID: String
+    }
+
+    private struct ITermCLIEntry: Decodable {
+        let id: String
+        let tty: String?
+        let formatted: String?
+    }
+
+    private static func fixtureData(_ name: String) -> Data? {
+        let path = URL(fileURLWithPath: home).appendingPathComponent("muster-e2e-terminal-\(name).json")
+        return try? Data(contentsOf: path)
+    }
+
+    private static func fixturePanes(_ name: String = "panes") -> [ITermPane]? {
+        fixtureData(name).flatMap { try? JSONDecoder().decode([ITermPane].self, from: $0) }
+    }
+
+    private static func uniquePane(in panes: [ITermPane], tty: String) -> ITermPane? {
+        let matches = panes.filter { $0.tty == tty }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private static func openCLIFixturePane(_ pane: ITermPane, for prompt: Prompt?) {
+        guard let id = pane.sessionID, let guid = UUID(uuidString: id)
+        else { return E2E.record("activate:iterm") }
+        E2E.record("iterm-cli:focus:" + id)
+        let current = fixtureData("cli-focus").flatMap { try? JSONDecoder().decode(ITermFocusFixture.self, from: $0) }
+        guard let current, sessionGUID(current.activeSessionID) == guid else { return }
+        if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
+    }
+
+    private static func openFixturePane(_ pane: ITermPane, for prompt: Prompt?) {
+        if let fixture = fixtureData("focus") {
+            let identities = fixtureData("identities").flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
+            guard let target = revealTarget(pane.sessionID ?? identities?[pane.tty]) else { return E2E.record("activate:iterm") }
+            E2E.record(target.url.absoluteString)
+            let current = try? JSONDecoder().decode(ITermFocusFixture.self, from: fixture)
+            guard let current, sessionGUID(current.activeSessionID) == target.guid else { return }
+        } else {
+            E2E.record("iterm:" + pane.tty)
+        }
+        if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
+    }
+
+    private static func openCodexTerminal(_ session: Session, for prompt: Prompt?) {
+        let title: String? = codexPaneTitle(session.codexThreadName).flatMap { label in
+            Store.shared.sessions.contains { other in
+                other.sid != session.sid && other.remoteHost == nil && other.codexClient == .tui
+                    && codexPaneTitle(other.codexThreadName) == label
+            } ? nil : label
+        }
+        if E2E.on {
+            if let panes = fixturePanes("cli-panes") {
+                guard let pane = codexPane(in: panes, sid: session.sid, title: title)
+                else { return E2E.record("activate:iterm") }
+                openCLIFixturePane(pane, for: prompt)
+                return
+            }
+            guard let pane = codexPane(in: fixturePanes() ?? [], sid: session.sid, title: title)
+            else { return E2E.record("activate:iterm") }
+            openFixturePane(pane, for: prompt)
+            return
+        }
+        guard let terminal = NSRunningApplication.runningApplications(withBundleIdentifier: iTermID).first else { return }
+        terminalQueue.async {
+            let ttys = ProcessHost.foregroundCodexTTYs()
+            let pane: ITermPane?
+            if let cli = iTermCLI(in: terminal), let panes = cliPanes(cli, matching: ttys, readFooter: true) {
+                pane = codexPane(in: panes, sid: session.sid, title: title)
+                if let pane, focusCLI(pane, using: cli, in: terminal, for: prompt) { return }
+            } else {
+                pane = codexPane(in: iTermCodexPanes(ttys: ttys), sid: session.sid, title: title)
+            }
+            guard let pane else {
+                terminalLog.notice("No exact iTerm pane matched the Codex thread")
+                DispatchQueue.main.async { terminal.activate() }
+                return
+            }
+            focusITerm(pane.tty, agent: .codex, in: terminal, for: prompt, activateIfUnresolved: true)
+        }
+    }
+
+    private static func codexPaneTitle(_ name: String?) -> String? {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name.count > 48 ? String(name.prefix(45)) + "..." : name
+    }
+
+    private static func codexPane(in panes: [ITermPane], sid: String, title: String?) -> ITermPane? {
+        let observed = panes.map { (pane: $0, ids: $0.threadIDs) }
+        if let id = UUID(uuidString: sid) {
+            let matching = observed.filter { $0.ids.contains(id) }
+            if !matching.isEmpty {
+                return matching.count == 1 && matching[0].ids.count == 1 ? matching[0].pane : nil
+            }
+        }
+        guard let title else { return nil }
+        let matching = observed.filter { $0.ids.isEmpty && $0.pane.showsTitle(title) }
+        return matching.count == 1 ? matching[0].pane : nil
+    }
+
+    private static func iTermCLI(in terminal: NSRunningApplication) -> URL? {
+        guard let url = terminal.bundleURL?.appendingPathComponent("Contents/Resources/utilities/it2"),
+              FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        return url
+    }
+
+    private static func cliPanes(_ cli: URL, matching ttys: Set<String>, readFooter: Bool) -> [ITermPane]? {
+        guard !ttys.isEmpty else { return [] }
+        let args = readFooter ? ["session", "list", "--json", "--format", #"\(session.terminalWindowName)"#]
+                              : ["session", "list", "--json"]
+        guard let data = iTermCLIOutput(cli, args), let entries = try? JSONDecoder().decode([ITermCLIEntry].self, from: data)
+        else {
+            terminalLog.notice("iTerm CLI pane enumeration failed")
+            return nil
+        }
+        var panes: [ITermPane] = []
+        for entry in entries {
+            guard let tty = entry.tty, ttys.contains(tty), UUID(uuidString: entry.id) != nil else { continue }
+            let footer: String
+            if readFooter {
+                guard let output = iTermCLIOutput(cli, ["session", "read", "--lines", "16", "--session", entry.id])
+                else {
+                    terminalLog.notice("iTerm CLI could not read a candidate pane")
+                    return nil
+                }
+                footer = String(decoding: output, as: UTF8.self)
+            } else {
+                footer = ""
+            }
+            panes.append(ITermPane(tty: tty, sessionID: entry.id, title: entry.formatted ?? "", footer: footer))
+        }
+        terminalLog.notice("iTerm CLI returned \(panes.count, privacy: .public) panes for \(ttys.count, privacy: .public) foreground devices")
+        return panes
+    }
+
+    /// Returns true once the CLI has dispatched the selection. An unverified
+    /// selection keeps its approval held.
+    private static func focusCLI(_ pane: ITermPane, using cli: URL, in terminal: NSRunningApplication, for prompt: Prompt?) -> Bool {
+        guard !terminal.isTerminated, let id = pane.sessionID, let guid = UUID(uuidString: id),
+              iTermCLIOutput(cli, ["app", "activate"]) != nil,
+              iTermCLIOutput(cli, ["session", "focus", id]) != nil else {
+            terminalLog.notice("iTerm CLI could not dispatch an exact pane selection")
+            return false
+        }
+        for attempt in 0..<3 {
+            if let data = iTermCLIOutput(cli, ["session", "get-var", "session.id", "--session", "active"]),
+               let active = try? JSONDecoder().decode(String.self, from: data),
+               sessionGUID(active) == guid, terminal.isActive {
+                terminalLog.notice("iTerm CLI verified the exact active pane")
+                if let prompt { DispatchQueue.main.async { Prompts.shared.releaseAfterOpening(prompt.id) } }
+                return true
+            }
+            if attempt < 2 { Thread.sleep(forTimeInterval: 0.12) }
+        }
+        terminalLog.notice("iTerm CLI could not verify the exact active pane")
+        return true
+    }
+
+    private static func iTermCodexPanes(ttys: Set<String>) -> [ITermPane] {
+        guard !ttys.isEmpty else {
+            terminalLog.notice("Found no foreground Codex terminal devices")
+            return []
+        }
+        guard let output = commandOutput("/usr/bin/osascript", ["-e", iTermPaneDetails] + ttys.sorted()) else {
+            terminalLog.notice("iTerm pane enumeration failed for \(ttys.count, privacy: .public) foreground devices")
+            return []
+        }
+        let panes = output.components(separatedBy: "\u{1e}").compactMap { record -> ITermPane? in
+            let fields = record.components(separatedBy: "\u{1f}")
+            guard fields.count == 3, ttys.contains(fields[0]) else { return nil }
+            return ITermPane(tty: fields[0], sessionID: nil, title: fields[1], footer: fields[2])
+        }
+        terminalLog.notice("iTerm returned \(panes.count, privacy: .public) panes for \(ttys.count, privacy: .public) foreground devices")
+        return panes
+    }
+
+    private static func normalizedSessionID(_ termID: String) -> String? {
+        let parts = termID.split(maxSplits: 1, whereSeparator: { $0 == "." || $0 == ":" })
+        guard parts.count == 2, parts[0].range(of: #"^w[0-9]+t[0-9]+p[0-9]+$"#, options: .regularExpression) != nil,
+              UUID(uuidString: String(parts[1])) != nil else { return nil }
+        return "\(parts[0]):\(parts[1])"
+    }
+
+    private static func sessionGUID(_ sessionID: String) -> UUID? {
+        if let guid = UUID(uuidString: sessionID) { return guid }
+        return normalizedSessionID(sessionID)?.split(separator: ":").last.flatMap { UUID(uuidString: String($0)) }
+    }
+
+    private static func revealTarget(_ sessionID: String?) -> (url: URL, guid: UUID)? {
+        guard let sessionID = sessionID.flatMap({ normalizedSessionID($0) }),
+              let guid = sessionGUID(sessionID),
+              let url = URL(string: "iterm2:reveal?sessionid=\(sessionID)") else { return nil }
+        return (url, guid)
+    }
+
+    private static func focusITerm(_ tty: String, agent: Agent, in terminal: NSRunningApplication, for prompt: Prompt?,
+                                   activateIfUnresolved: Bool) {
+        guard !terminal.isTerminated, let appURL = terminal.bundleURL else { return }
+        let identity = ProcessHost.iTermIdentity(tty: tty, agent: agent)
+        let nativeID: String?
+        switch identity {
+        case .exact(let id):
+            nativeID = id
+        case .unavailable:
+            nativeID = nil
+            terminalLog.notice("No native iTerm process identity for the matched pane")
+        case .ambiguous:
+            terminalLog.notice("Conflicting native iTerm identities for the matched pane")
+            return
+        }
+        let urlTypes = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+        let hasScheme = urlTypes.contains { ($0["CFBundleURLSchemes"] as? [String])?.contains("iterm2") == true }
+        guard hasScheme, let target = revealTarget(nativeID) else {
+            terminalLog.notice("Native iTerm reveal unavailable for the matched pane")
+            let result = commandOutput("/usr/bin/osascript", ["-e", iTermFocus, tty])
+            DispatchQueue.main.async {
+                if result?.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
+                    if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
+                } else if activateIfUnresolved {
+                    terminal.activate()
+                }
+            }
+            return
+        }
+        terminalLog.notice("Accepted one native iTerm process identity for the matched pane")
+        NSWorkspace.shared.open([target.url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+            guard error == nil, app?.processIdentifier == terminal.processIdentifier else {
+                terminalLog.notice("Could not dispatch the session reveal to the running iTerm app")
+                return
+            }
+            terminalQueue.async {
+                let activeTTY = commandOutput("/usr/bin/osascript", ["-e", iTermActivePane, tty])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard activeTTY == tty else {
+                    terminalLog.notice("iTerm session reveal could not verify the exact active pane")
+                    return
+                }
+                terminalLog.notice("iTerm session reveal verified the exact active pane")
+                if let prompt {
+                    DispatchQueue.main.async { Prompts.shared.releaseAfterOpening(prompt.id) }
+                }
+            }
+        }
+    }
+
+    // Inspect the visible footer only when opening a Codex thread in iTerm.
+    private static let iTermPaneDetails = """
+        on run argv
+            set fieldSeparator to character id 31
+            set paneRecords to {}
+            tell application id "com.googlecode.iterm2"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        repeat with p in sessions of t
+                            set paneTTY to tty of p
+                            if argv contains paneTTY then
+                                set paneTitle to ""
+                                try
+                                    tell p to set paneTitle to variable named "session.terminalWindowName"
+                                    if paneTitle is missing value then set paneTitle to ""
+                                end try
+                                set visibleLines to paragraphs of (text of p)
+                                set lineCount to count visibleLines
+                                if lineCount > 4 then set visibleLines to items (lineCount - 3) thru lineCount of visibleLines
+                                set AppleScript's text item delimiters to linefeed
+                                set paneFooter to visibleLines as text
+                                set end of paneRecords to paneTTY & fieldSeparator & paneTitle & fieldSeparator & paneFooter
+                            end if
+                        end repeat
+                    end repeat
+                end repeat
+            end tell
+            set AppleScript's text item delimiters to character id 30
+            return paneRecords as text
+        end run
+        """
+
+    private static let iTermActivePane = """
+        on run argv
+            set targetTTY to item 1 of argv
+            tell application id "com.googlecode.iterm2"
+                repeat 8 times
+                    if frontmost then
+                        try
+                            set activeTTY to tty of current session of current window
+                            if activeTTY is targetTTY then return activeTTY
+                        end try
+                    end if
+                    delay 0.1
+                end repeat
+            end tell
+            return ""
+        end run
+        """
+
+    private static let iTermFocus = """
+        on run argv
+            set targetTTY to item 1 of argv
+            tell application id "com.googlecode.iterm2"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        repeat with p in sessions of t
+                            if tty of p is targetTTY then
+                                if miniaturized of w then set miniaturized of w to false
+                                select t
+                                select p
+                                set frontmost of w to true
+                                activate
+                                return (tty of current session of current window is targetTTY)
+                            end if
+                        end repeat
+                    end repeat
+                end repeat
+            end tell
+            return false
+        end run
+        """
 
     static func activate(_ agent: Agent) {
         if E2E.on { return E2E.record("activate:" + agent.rawValue) }
@@ -280,19 +661,187 @@ enum Opener {
     }
 }
 
-/// Finds the app hosting a live CLI agent: the process named after the agent whose
-/// working directory is the session's project, walked up to its first regular app.
 enum ProcessHost {
+    struct Origin {
+        let tty: String?
+        let app: NSRunningApplication?
+    }
+
+    enum ITermIdentity {
+        case exact(String), unavailable, ambiguous
+    }
+
+    private struct OriginLookup {
+        let client: UInt16
+        let server: UInt16
+        let complete: (Origin?) -> Void
+    }
+
+    private static let originQueue = DispatchQueue(label: "muster.hook-origin", qos: .userInitiated)
+    private static var queuedOrigins: [OriginLookup] = []
+    private static var lookingUpOrigins = false
+
+    /// Identifies the peer while it still owns the connection for the held request.
+    static func findOrigin(of exchange: HookServer.Exchange, completion: @escaping (Origin?) -> Void) {
+        guard let client = exchange.clientPort else { completion(nil); return }
+        queuedOrigins.append(OriginLookup(client: client, server: exchange.serverPort, complete: completion))
+        guard !lookingUpOrigins else { return }
+        lookingUpOrigins = true
+        // Concurrent hooks share one socket snapshot.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: resolveOrigins)
+    }
+
+    private static func resolveOrigins() {
+        let batch = queuedOrigins
+        queuedOrigins.removeAll(keepingCapacity: true)
+        originQueue.async {
+            let servers = Set(batch.map(\.server))
+            let clients = Dictionary(uniqueKeysWithValues: servers.map { ($0, clientPIDs(on: $0)) })
+            let matches = batch.map { ($0, clients[$0.server]?[$0.client]) }
+            let pids = Set(matches.compactMap { $0.1 })
+            // Legacy e2e fixtures inherit the terminal running the harness. The routing
+            // fixtures create distinct PTYs, which go through the same lookup as live hooks.
+            let harnessTTY = E2E.on ? controllingTTY(getpid()) : nil
+            let ttys = pids.reduce(into: [pid_t: String]()) { ttys, pid in
+                if let tty = controllingTTY(pid), tty != harnessTTY { ttys[pid] = tty }
+            }
+            DispatchQueue.main.async {
+                let origins = Dictionary(uniqueKeysWithValues: pids.map {
+                    ($0, Origin(tty: ttys[$0], app: regularApp(containing: $0)))
+                })
+                for (lookup, pid) in matches { lookup.complete(pid.flatMap { origins[$0] }) }
+                if queuedOrigins.isEmpty { lookingUpOrigins = false }
+                else { resolveOrigins() }
+            }
+        }
+    }
+
+    private static func clientPIDs(on server: UInt16) -> [UInt16: pid_t] {
+        let arguments = ["-nP", "-a", "-i4TCP@127.0.0.1:\(server)", "-sTCP:ESTABLISHED", "-Fpn"]
+        guard let output = commandOutput("/usr/sbin/lsof", arguments) else { return [:] }
+        // lsof includes both sockets. Only lines directed to the listener are hook clients.
+        let local = "n127.0.0.1:"
+        let remote = "->127.0.0.1:\(server)"
+        var clients: [UInt16: pid_t] = [:]
+        var pid: pid_t?
+        for field in output.split(separator: "\n") {
+            if field.first == "p" { pid = pid_t(field.dropFirst()) }
+            if let pid, field.hasPrefix(local), field.hasSuffix(remote),
+               let port = UInt16(field.dropFirst(local.count).dropLast(remote.count)) {
+                clients[port] = pid
+            }
+        }
+        return clients
+    }
+
+    static func foregroundCodexTTYs() -> Set<String> {
+        Set(allPIDs().filter { name($0) == "codex" }.compactMap { controllingTTY($0, foreground: true) })
+    }
+
+    static func iTermIdentity(tty: String, agent: Agent) -> ITermIdentity {
+        guard agent == .codex || agent == .claude else { return .unavailable }
+        let user = getuid()
+        var found: String?
+        for pid in allPIDs() where name(pid) == agent.rawValue {
+            guard let info = processInfo(pid), info.pbi_uid == user, info.pbi_ruid == user,
+                  controllingTTY(info, foreground: true) == tty else { continue }
+            let identity = iTermEnvironmentIdentity(pid)
+            guard let current = processInfo(pid), current.pbi_uid == user, current.pbi_ruid == user,
+                  current.pbi_start_tvsec == info.pbi_start_tvsec, current.pbi_start_tvusec == info.pbi_start_tvusec,
+                  controllingTTY(current, foreground: true) == tty else { continue }
+            switch identity {
+            case .exact(let value):
+                if let found, found.caseInsensitiveCompare(value) != .orderedSame { return .ambiguous }
+                found = value
+            case .ambiguous:
+                return .ambiguous
+            case .unavailable:
+                continue
+            }
+        }
+        return found.map(ITermIdentity.exact) ?? .unavailable
+    }
+
+    private static func iTermEnvironmentIdentity(_ pid: pid_t) -> ITermIdentity {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        let mibCount = UInt32(mib.count)
+        var size = 0
+        let header = MemoryLayout<Int32>.size
+        guard sysctl(&mib, mibCount, nil, &size, nil, 0) == 0, size > header, size <= Int(ARG_MAX) + header
+        else { return .unavailable }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: MemoryLayout<Int32>.alignment)
+        defer {
+            _ = memset_s(buffer.baseAddress, buffer.count, 0, buffer.count)
+            buffer.deallocate()
+        }
+        guard sysctl(&mib, mibCount, buffer.baseAddress, &size, nil, 0) == 0, size > header, size <= buffer.count
+        else { return .unavailable }
+        return iTermEnvironmentIdentity(in: UnsafeRawBufferPointer(rebasing: buffer[..<size]))
+    }
+
+    private static func iTermEnvironmentIdentity(in bytes: UnsafeRawBufferPointer) -> ITermIdentity {
+        let argc = Int(bytes.loadUnaligned(as: Int32.self))
+        var offset = MemoryLayout<Int32>.size
+        guard argc > 0, argc < bytes.count - offset else { return .unavailable }
+
+        func nextField() -> Range<Int>? {
+            guard let end = bytes[offset...].firstIndex(of: 0) else { return nil }
+            defer { offset = end + 1 }
+            return offset..<end
+        }
+
+        // KERN_PROCARGS2 puts the executable path and padding before argv.
+        guard nextField() != nil else { return .unavailable }
+        while offset < bytes.count, bytes[offset] == 0 { offset += 1 }
+        for _ in 0..<argc {
+            guard nextField() != nil else { return .unavailable }
+        }
+
+        let key = Array("ITERM_SESSION_ID=".utf8)
+        var found: String?
+        while let field = nextField(), !field.isEmpty {
+            guard bytes[field].starts(with: key) else { continue }
+            let value = bytes[(field.lowerBound + key.count)..<field.upperBound]
+            guard value.count <= 80, let id = String(bytes: value, encoding: .ascii) else { continue }
+            if let found, found.caseInsensitiveCompare(id) != .orderedSame { return .ambiguous }
+            found = id
+        }
+        return found.map(ITermIdentity.exact) ?? .unavailable
+    }
+
+    private static func controllingTTY(_ pid: pid_t, foreground: Bool = false) -> String? {
+        guard let info = processInfo(pid) else { return nil }
+        return controllingTTY(info, foreground: foreground)
+    }
+
+    private static func controllingTTY(_ info: proc_bsdinfo, foreground: Bool) -> String? {
+        guard info.e_tdev != UInt32.max, !foreground || info.pbi_pgid == info.e_tpgid else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let device = dev_t(bitPattern: info.e_tdev)
+        guard devname_r(device, mode_t(S_IFCHR), &buffer, Int32(buffer.count)) != nil else { return nil }
+        let name = String(cString: buffer)
+        let suffix = name.dropFirst(4)
+        guard name.hasPrefix("ttys"), !suffix.isEmpty, suffix.allSatisfy(\.isNumber) else { return nil }
+        return "/dev/" + name
+    }
+
+    /// Fallback for sessions visible only in the transcript.
     static func app(running s: Session) -> NSRunningApplication? {
         if E2E.on { return nil }
         let names: Set<String> = s.agent == .claude ? ["claude"] : s.agent == .codex ? ["codex"] : []
         guard !names.isEmpty, !s.project.isEmpty else { return nil }
         for pid in allPIDs() where names.contains(name(pid)) && cwd(pid) == s.project {
-            var p: pid_t? = pid
-            while let q = p, q > 1 {
-                if let app = NSRunningApplication(processIdentifier: q), app.activationPolicy == .regular { return app }
-                p = parent(q)
-            }
+            if let app = regularApp(containing: pid) { return app }
+        }
+        return nil
+    }
+
+    private static func regularApp(containing pid: pid_t) -> NSRunningApplication? {
+        var candidate = pid
+        while candidate > 1 {
+            if let app = NSRunningApplication(processIdentifier: candidate), app.activationPolicy == .regular { return app }
+            guard let info = processInfo(candidate) else { return nil }
+            candidate = pid_t(info.pbi_ppid)
         }
         return nil
     }
@@ -318,10 +867,63 @@ enum ProcessHost {
         return withUnsafeBytes(of: info.pvi_cdir.vip_path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
     }
 
-    private static func parent(_ pid: pid_t) -> pid_t? {
+    private static func processInfo(_ pid: pid_t) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return pid_t(info.pbi_ppid)
+        return info
     }
+}
+
+/// CLI commands are local API calls. Bound their runtime so an unavailable iTerm
+/// connection cannot stall later card clicks on the terminal queue.
+private func iTermCLIOutput(_ executable: URL, _ arguments: [String]) -> Data? {
+    let process = Process()
+    let output = Pipe()
+    let exited = DispatchSemaphore(value: 0)
+    process.executableURL = executable
+    process.arguments = arguments
+    var environment = ProcessInfo.processInfo.environment
+    for key in ["ITERM_SESSION_ID", "TERM_SESSION_ID", "TMUX", "TMUX_PANE"] { environment[key] = nil }
+    process.environment = environment
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { _ in exited.signal() }
+    guard (try? process.run()) != nil else { return nil }
+    defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+    let fd = output.fileHandleForReading.fileDescriptor
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    while true {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { return nil }
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, Int32(ceil(remaining * 1000))) > 0,
+              (descriptor.revents & Int16(POLLIN | POLLHUP)) != 0 else { return nil }
+        let count = read(fd, &buffer, buffer.count)
+        guard count >= 0, data.count + count <= 2 << 20 else { return nil }
+        if count == 0 { break }
+        data.append(contentsOf: buffer.prefix(count))
+    }
+    let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+    guard exited.wait(timeout: .now() + remaining) == .success, process.terminationStatus == 0 else { return nil }
+    return data
+}
+
+/// Both callers run on a background queue.
+private func commandOutput(_ executable: String, _ arguments: [String]) -> String? {
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)
 }

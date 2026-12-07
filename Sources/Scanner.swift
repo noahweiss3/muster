@@ -1381,7 +1381,7 @@ final class ClaudeReader {
 // MARK: - Codex (desktop app and CLI)
 
 final class CodexReader {
-    private static let eventKeys = ["token_count", "task_started", "task_complete", "turn_aborted", "turn_context",
+    private static let eventKeys = ["session_meta", "token_count", "task_started", "task_complete", "turn_aborted", "turn_context",
                                     "request_user_input", "function_call_output", "send_user_message_question_reply",
                                     "\"role\":\"user\"", "\"role\": \"user\""].map { Array($0.utf8) }
 
@@ -1389,6 +1389,7 @@ final class CodexReader {
     private struct Rollout {
         var info: FileInfo?
         var offset: UInt64 = 0
+        var client: CodexClient?
         var status: (Status, Date)?
         var activity = Date.distantPast
         var model: String?
@@ -1421,7 +1422,7 @@ final class CodexReader {
         }
     }
 
-    private struct Row { let id, path, title, cwd: String; let updated: Int64 }
+    private struct Row { let id, path, title, cwd: String; let updated: Int64; let name: String? }
 
     private var rollouts: [String: Rollout] = [:]
     private var rows: [Row]?
@@ -1453,6 +1454,11 @@ final class CodexReader {
         next.offset = LineReader.reverse(fd, from: r.offset, to: f.size) { line in
             guard Bytes.has(line, eventKeys), let d = decode(line) else { return true }
             let p = d["payload"] as? [String: Any]
+            // On the first read the oldest metadata record wins. The daemon can
+            // report a TUI thread's source as vscode, but preserves its originator.
+            if r.offset == 0, d["type"] as? String == "session_meta" {
+                next.client = (p?["originator"] as? String).flatMap(CodexClient.init(rawValue:))
+            }
             if p?["type"] as? String == "message", let text = Self.text(p), text.contains("send_user_message_question_reply") {
                 for reply in Self.questionReplies(text) {
                     if let index = reply.index { replied[reply.call, default: []].insert(index) }
@@ -1578,10 +1584,11 @@ final class CodexReader {
                 // An open connection would keep reading a file that just became unreadable.
                 if access(db.path, R_OK) != 0 { connection = nil }
                 let refreshed: [Row]? = access(db.path, R_OK) != 0 ? nil : SQLiteRO.connection(db.path, &connection, ino: db.ino)?.rows(
-                    "SELECT id, rollout_path, COALESCE(NULLIF(name,''), NULLIF(title,''), first_user_message, ''), cwd, updated_at_ms " +
+                    "SELECT id, rollout_path, COALESCE(NULLIF(name,''), NULLIF(title,''), first_user_message, ''), cwd, updated_at_ms, NULLIF(name,'') " +
                     "FROM threads WHERE archived = 0 AND updated_at_ms > ?", [cutoff])?.compactMap { r in
                         guard let id = r[0] as? String, let path = r[1] as? String else { return nil }
-                        return Row(id: id, path: path, title: r[2] as? String ?? "", cwd: r[3] as? String ?? "", updated: r[4] as? Int64 ?? 0)
+                        return Row(id: id, path: path, title: r[2] as? String ?? "", cwd: r[3] as? String ?? "",
+                                   updated: r[4] as? Int64 ?? 0, name: r[5] as? String)
                     }
                 rowsReadable = refreshed != nil
                 if let refreshed { rows = refreshed; dbStamp = stamp }
@@ -1599,6 +1606,8 @@ final class CodexReader {
                             title: String(r.title.prefix(80)), project: r.cwd, appID: "")
             s.asking = res.3
             s.lastActivity = rollouts[r.path]?.activity
+            s.codexClient = rollouts[r.path]?.client
+            s.codexThreadName = r.name
             s.account(res.2)
             return s
         }
