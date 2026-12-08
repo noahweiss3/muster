@@ -89,6 +89,7 @@ final class Headless {
         codexITermFocus()
         codexITermProcessIdentity()
         codexITermCLIFocus()
+        claudeITermCLIForeground()
         remoteSessions()
         files()
         failSafe()
@@ -1224,6 +1225,62 @@ final class Headless {
             }
             if app.state()?.promptID(terminal.key) != nil { answer(prompt, "deny") }
             expect(app, "the detached approval clears before the next CLI focus check") { $0.promptID(terminal.key) == nil }
+        }
+    }
+
+    private func claudeITermCLIForeground() {
+        section("Bringing the iTerm question to the foreground")
+        let panesFile = "muster-e2e-terminal-cli-panes.json"
+        let focusFile = "muster-e2e-terminal-cli-focus.json"
+        defer { [panesFile, focusFile].forEach(fx.remove) }
+        let targetGUID = "731B0BF7-A63B-47D2-96EE-A4A2F5B85D49"
+        let otherGUID = "CD03DC67-F116-4DE5-AB50-1BC73F960D37"
+        let project = "shared-claude-foreground"
+        app.act("front", ["agent": NSNull()])
+
+        for confirmedForeground in [false, true] {
+            let session = ClaudeFixture(fx, project: project)
+            let question = "Which database should the cache use?"
+            session.write(session.user("Choose a cache database"), session.ask(question))
+            let input = ClaudeFixture.questions(question)
+            let hook = ApprovalClient(fx: fx, port: questionURL.port, path: questionURL.path, headers: claudeHeaders,
+                                      payload: session.preToolUsePayload(tool: "AskUserQuestion", input: input), terminal: true)
+            let prompt = held("claude", session.sid, "question", "Claude Code holds a native question from its terminal")
+            guard let tty = hook.tty, tty.hasPrefix("/dev/ttys") else {
+                if prompt != nil { answer(prompt, "deny") }
+                return check(false, "the Claude question arrived from a real macOS PTY")
+            }
+            let otherTTY = tty == "/dev/ttys093" ? "/dev/ttys094" : "/dev/ttys093"
+            fx.write(panesFile, json([
+                ["tty": otherTTY, "sessionID": otherGUID, "title": project, "footer": ""],
+                ["tty": tty, "sessionID": targetGUID, "title": project, "footer": ""]
+            ]))
+            fx.write(focusFile, json(["activeSessionID": targetGUID, "appIsFrontmost": false,
+                                     "afterForegroundRequest": ["activeSessionID": targetGUID, "appIsFrontmost": confirmedForeground]]))
+
+            if let id = prompt?["id"] as? String, expect(app, "the Claude question is visible on its alert", {
+                $0.visible("alert") && $0.alertSession == session.id && $0.promptID(session.id) == id
+            }) {
+                let count = fx.opened().count
+                app.act("alert", ["part": "open"])
+                _ = until(app, within: 1.5) { _ in self.fx.opened().count >= count + 2 }
+                let events = Array(fx.opened().dropFirst(count))
+                check(events.first?["url"] as? String == "iterm-cli:focus:" + targetGUID && events.first?["sid"] as? String == session.sid,
+                      "the question card focuses the exact iTerm pane with the requesting PTY")
+                check(events.compactMap { $0["url"] as? String } == ["iterm-cli:focus:" + targetGUID, "iterm-cli:foreground"],
+                      "the question card requests the iTerm foreground after selecting the pane")
+                if confirmedForeground {
+                    let response = hook.response(within: 2)
+                    check(response?.isEmpty200 == true && response?.headers["x-muster"] == "release",
+                          "Claude gets its question back once the exact pane is visible in the foreground")
+                } else {
+                    check(hook.response(within: 0.8) == nil && app.state()?.promptID(session.id) == id,
+                          "the original Claude question remains held while iTerm stays in the background")
+                }
+            }
+            if app.state()?.promptID(session.id) != nil { answer(prompt, "deny") }
+            session.append(session.toolResult(), session.reply())
+            expect(app, "the Claude question has cleared before the next scenario") { $0.promptID(session.id) == nil && $0.status(session.id) == "done" }
         }
     }
 

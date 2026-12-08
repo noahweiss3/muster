@@ -220,10 +220,13 @@ enum Opener {
     private static let iTermID = "com.googlecode.iterm2"
     private static let terminalQueue = DispatchQueue(label: "muster.open-terminal", qos: .userInitiated)
     private static let terminalLog = Logger(subsystem: "dev.muster", category: "iTermRouting")
+    private static var navigation: UInt64 = 0  // main queue
 
     /// Opens a held approval in its terminal pane or the agent's own app.
     static func open(_ s: Session) {
         guard !Store.demo else { return }
+        navigation &+= 1
+        let request = navigation
         Store.shared.markOpened(s)
         Stats.record(.jumped)
         if E2E.on { E2E.opening = s }
@@ -248,11 +251,11 @@ enum Opener {
         }
         let prompt = s.promptID.flatMap { Prompts.shared.pending[$0] }
         if let prompt, let tty = prompt.origin?.tty {
-            openTerminal(tty, for: prompt)
+            openTerminal(tty, for: prompt, request: request)
             return
         }
         if s.codexClient == .tui, s.status == .needsYou {
-            openCodexTerminal(s, for: prompt)
+            openCodexTerminal(s, for: prompt, request: request)
             return
         }
         // The directory heuristic is only for sessions without a hook or a desktop mapping.
@@ -276,7 +279,7 @@ enum Opener {
         activate(s.agent)
     }
 
-    private static func openTerminal(_ tty: String, for prompt: Prompt) {
+    private static func openTerminal(_ tty: String, for prompt: Prompt, request: UInt64) {
         if E2E.on {
             if let panes = fixturePanes("cli-panes"), let pane = uniquePane(in: panes, tty: tty) {
                 openCLIFixturePane(pane, for: prompt)
@@ -293,7 +296,9 @@ enum Opener {
         guard let terminal = NSRunningApplication.runningApplications(withBundleIdentifier: iTermID).first else { return }
         terminalQueue.async {
             if let cli = iTermCLI(in: terminal), let panes = cliPanes(cli, matching: [tty], readFooter: false),
-               let pane = uniquePane(in: panes, tty: tty), focusCLI(pane, using: cli, in: terminal, for: prompt) { return }
+               let pane = uniquePane(in: panes, tty: tty),
+               focusCLI(pane, using: cli, in: terminal, for: prompt, request: request) { return }
+            guard isCurrentNavigation(request) else { return }
             focusITerm(tty, agent: prompt.agent, in: terminal, for: prompt,
                       activateIfUnresolved: prompt.origin?.app?.bundleIdentifier == iTermID)
         }
@@ -323,8 +328,10 @@ enum Opener {
         }
     }
 
-    private struct ITermFocusFixture: Decodable {
+    private final class ITermFocusFixture: Decodable {
         let activeSessionID: String
+        let appIsFrontmost: Bool?
+        let afterForegroundRequest: ITermFocusFixture?
     }
 
     private struct ITermCLIEntry: Decodable {
@@ -350,9 +357,19 @@ enum Opener {
     private static func openCLIFixturePane(_ pane: ITermPane, for prompt: Prompt?) {
         guard let id = pane.sessionID, let guid = UUID(uuidString: id)
         else { return E2E.record("activate:iterm") }
+        let opening = E2E.opening
         E2E.record("iterm-cli:focus:" + id)
-        let current = fixtureData("cli-focus").flatMap { try? JSONDecoder().decode(ITermFocusFixture.self, from: $0) }
-        guard let current, sessionGUID(current.activeSessionID) == guid else { return }
+        guard let current = fixtureData("cli-focus").flatMap({ try? JSONDecoder().decode(ITermFocusFixture.self, from: $0) })
+        else { return }
+        if current.appIsFrontmost == false {
+            E2E.opening = opening
+            E2E.record("iterm-cli:foreground")
+            guard let confirmed = current.afterForegroundRequest,
+                  matchesCLIFocus(confirmed.activeSessionID, guid: guid, foreground: confirmed.appIsFrontmost == true)
+            else { return }
+        } else {
+            guard matchesCLIFocus(current.activeSessionID, guid: guid, foreground: true) else { return }
+        }
         if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
     }
 
@@ -369,7 +386,7 @@ enum Opener {
         if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
     }
 
-    private static func openCodexTerminal(_ session: Session, for prompt: Prompt?) {
+    private static func openCodexTerminal(_ session: Session, for prompt: Prompt?, request: UInt64) {
         let title: String? = codexPaneTitle(session.codexThreadName).flatMap { label in
             Store.shared.sessions.contains { other in
                 other.sid != session.sid && other.remoteHost == nil && other.codexClient == .tui
@@ -394,13 +411,17 @@ enum Opener {
             let pane: ITermPane?
             if let cli = iTermCLI(in: terminal), let panes = cliPanes(cli, matching: ttys, readFooter: true) {
                 pane = codexPane(in: panes, sid: session.sid, title: title)
-                if let pane, focusCLI(pane, using: cli, in: terminal, for: prompt) { return }
+                if let pane, focusCLI(pane, using: cli, in: terminal, for: prompt, request: request) { return }
             } else {
+                guard isCurrentNavigation(request) else { return }
                 pane = codexPane(in: iTermCodexPanes(ttys: ttys), sid: session.sid, title: title)
             }
+            guard isCurrentNavigation(request) else { return }
             guard let pane else {
                 terminalLog.notice("No exact iTerm pane matched the Codex thread")
-                DispatchQueue.main.async { terminal.activate() }
+                DispatchQueue.main.async {
+                    if navigation == request { terminal.activate() }
+                }
                 return
             }
             focusITerm(pane.tty, agent: .codex, in: terminal, for: prompt, activateIfUnresolved: true)
@@ -462,25 +483,93 @@ enum Opener {
 
     /// Returns true once the CLI has dispatched the selection. An unverified
     /// selection keeps its approval held.
-    private static func focusCLI(_ pane: ITermPane, using cli: URL, in terminal: NSRunningApplication, for prompt: Prompt?) -> Bool {
+    private static func focusCLI(_ pane: ITermPane, using cli: URL, in terminal: NSRunningApplication,
+                                 for prompt: Prompt?, request: UInt64) -> Bool {
+        guard isCurrentNavigation(request) else { return true }
         guard !terminal.isTerminated, let id = pane.sessionID, let guid = UUID(uuidString: id),
-              iTermCLIOutput(cli, ["app", "activate"]) != nil,
-              iTermCLIOutput(cli, ["session", "focus", id]) != nil else {
+              iTermCLIOutput(cli, ["app", "activate"]) != nil else {
+            terminalLog.notice("iTerm CLI could not prepare an exact pane selection")
+            return false
+        }
+        guard isCurrentNavigation(request) else { return true }
+        guard iTermCLIOutput(cli, ["session", "focus", id]) != nil else {
             terminalLog.notice("iTerm CLI could not dispatch an exact pane selection")
             return false
         }
-        for attempt in 0..<3 {
-            if let data = iTermCLIOutput(cli, ["session", "get-var", "session.id", "--session", "active"]),
-               let active = try? JSONDecoder().decode(String.self, from: data),
-               sessionGUID(active) == guid, terminal.isActive {
-                terminalLog.notice("iTerm CLI verified the exact active pane")
-                if let prompt { DispatchQueue.main.async { Prompts.shared.releaseAfterOpening(prompt.id) } }
+        if iTermIsFrontmost(terminal, request: request) {
+            if verifyCLIFocus(guid, using: cli, in: terminal, for: prompt, request: request) { return true }
+            if iTermIsFrontmost(terminal, request: request) {
+                terminalLog.notice("iTerm CLI could not verify the exact active pane")
                 return true
+            }
+        }
+        requestCLIForeground(id, guid: guid, using: cli, in: terminal, for: prompt, request: request)
+        return true
+    }
+
+    private static func isCurrentNavigation(_ request: UInt64) -> Bool {
+        DispatchQueue.main.sync { navigation == request }
+    }
+
+    private static func iTermIsFrontmost(_ terminal: NSRunningApplication, request: UInt64) -> Bool {
+        DispatchQueue.main.sync {
+            navigation == request && NSWorkspace.shared.frontmostApplication?.processIdentifier == terminal.processIdentifier
+        }
+    }
+
+    private static func matchesCLIFocus(_ activeID: String, guid: UUID, foreground: Bool) -> Bool {
+        foreground && sessionGUID(activeID) == guid
+    }
+
+    private static func verifyCLIFocus(_ guid: UUID, using cli: URL, in terminal: NSRunningApplication,
+                                       for prompt: Prompt?, request: UInt64) -> Bool {
+        for attempt in 0..<3 {
+            if iTermIsFrontmost(terminal, request: request),
+               let data = iTermCLIOutput(cli, ["session", "get-var", "session.id", "--session", "active"]),
+               let active = try? JSONDecoder().decode(String.self, from: data) {
+                let confirmed = DispatchQueue.main.sync {
+                    guard navigation == request else { return false }
+                    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == terminal.processIdentifier
+                    guard matchesCLIFocus(active, guid: guid, foreground: foreground) else { return false }
+                    terminalLog.notice("iTerm CLI verified the exact active pane")
+                    if let prompt { Prompts.shared.releaseAfterOpening(prompt.id) }
+                    return true
+                }
+                if confirmed { return true }
             }
             if attempt < 2 { Thread.sleep(forTimeInterval: 0.12) }
         }
-        terminalLog.notice("iTerm CLI could not verify the exact active pane")
-        return true
+        return false
+    }
+
+    private static func requestCLIForeground(_ id: String, guid: UUID, using cli: URL, in terminal: NSRunningApplication,
+                                             for prompt: Prompt?, request: UInt64) {
+        DispatchQueue.main.async {
+            guard navigation == request, !terminal.isTerminated, let url = terminal.bundleURL else { return }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            config.createsNewApplicationInstance = false
+            config.allowsRunningApplicationSubstitution = false
+            config.addsToRecentItems = false
+            terminalLog.notice("Requesting the iTerm foreground after exact pane selection")
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+                guard error == nil, app?.processIdentifier == terminal.processIdentifier else {
+                    terminalLog.notice("Workspace could not activate the same iTerm process")
+                    return
+                }
+                terminalQueue.async {
+                    if verifyCLIFocus(guid, using: cli, in: terminal, for: prompt, request: request) { return }
+                    guard iTermIsFrontmost(terminal, request: request) else {
+                        terminalLog.notice("iTerm foreground recovery did not confirm the active application")
+                        return
+                    }
+                    // Activation can restore a different window. Give the exact pane one more selection.
+                    if iTermCLIOutput(cli, ["session", "focus", id]) != nil,
+                       verifyCLIFocus(guid, using: cli, in: terminal, for: prompt, request: request) { return }
+                    terminalLog.notice("iTerm foreground recovery could not verify the exact active pane")
+                }
+            }
+        }
     }
 
     private static func iTermCodexPanes(ttys: Set<String>) -> [ITermPane] {
